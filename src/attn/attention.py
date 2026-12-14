@@ -11,16 +11,16 @@ class Attention(nn.Module):
     ) -> Tensor:
         """
         Args:
-            q: [B, H, T, D]
-            k: [B, H, T, D]
-            v: [B, H, T, D]
+            q: [B, H, T_q, D]
+            k: [B, H, T_kv, D]
+            v: [B, H, T_kv, D]
             mask: Boolean mask broadcastable to the attention scores.
                 True allows attention. Fully masked queries return zeros.
         Returns:
-            outputs: [B, H, T, D]
+            outputs: [B, H, T_q, D]
         """
         D = q.size(dim=-1)
-        scores = q @ k.transpose(-2, -1)  # [B, H, T_q, T_k]
+        scores = q @ k.transpose(-2, -1)  # [B, H, T_q, T_kv]
         scores = scores / sqrt(D)
         fully_masked = None
         if mask is not None:
@@ -28,7 +28,7 @@ class Attention(nn.Module):
             scores.masked_fill_(~mask, -torch.inf)
             scores.masked_fill_(fully_masked, 0.0)
 
-        weights = torch.softmax(scores, dim=-1)  # [B, H, T_q, T_k]
+        weights = torch.softmax(scores, dim=-1)  # [B, H, T_q, T_kv]
         if fully_masked is not None:
             weights = weights.masked_fill(fully_masked, 0.0)
 
@@ -37,7 +37,11 @@ class Attention(nn.Module):
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, hidden_size: int, num_heads: int):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+    ):
         super().__init__()
         self.hidden_size = hidden_size
         self.num_heads = num_heads
@@ -49,7 +53,12 @@ class MultiHeadAttention(nn.Module):
         self.w_o = nn.Linear(hidden_size, hidden_size)
         self.attention = Attention()
 
-    def forward(self, hidden: Tensor, mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        hidden: Tensor,
+        mask: Tensor | None = None,
+        past_key_value: tuple[Tensor, Tensor] | None = None,  # [B, H, T_past, D_h]
+    ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
         """
         Args:
             hidden: [B, T, hidden_size]
@@ -59,8 +68,7 @@ class MultiHeadAttention(nn.Module):
             output: [B, T, hidden_size]
         """
         B, T, D = hidden.shape
-        if D != self.hidden_size:
-            raise AssertionError
+        assert D == self.hidden_size, "input shape mismatches"
         q = (
             self.w_q(hidden)
             .reshape(B, T, self.num_heads, self.head_dim)
@@ -76,15 +84,11 @@ class MultiHeadAttention(nn.Module):
             .reshape(B, T, self.num_heads, self.head_dim)
             .transpose(-2, -3)
         )  # [B, H, T, D_h]
+        if past_key_value is not None:
+            k_cache, v_cache = past_key_value
+            k = torch.concat((k_cache, k), dim=-2)
+            v = torch.concat((v_cache, v), dim=-2)
         output = self.attention(q, k, v, mask)
         output = output.transpose(-2, -3).contiguous().view(B, T, D)
         output = self.w_o(output)
-        return output
-
-
-class MultiGroupAttention(nn.Module):
-    def __init__(self):
-        super().__init__()
-
-    def forward(self, hidden: Tensor, mask: Tensor | None) -> Tensor:
-        pass
+        return (output, (k, v))
