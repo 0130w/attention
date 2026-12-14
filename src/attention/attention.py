@@ -12,8 +12,8 @@ class Attention(nn.Module):
         """
         Args:
             q: [B, H, T_q, D]
-            k: [B, H, T_kv, D]
-            v: [B, H, T_kv, D]
+            k: [B, H, T_kv, D] or [B, 1, T_kv, D] for shared keys.
+            v: [B, H, T_kv, D] or [B, 1, T_kv, D] for shared values.
             mask: Boolean mask broadcastable to the attention scores.
                 True allows attention. Fully masked queries return zeros.
         Returns:
@@ -57,15 +57,19 @@ class MultiHeadAttention(nn.Module):
         self,
         hidden: Tensor,
         mask: Tensor | None = None,
-        past_key_value: tuple[Tensor, Tensor] | None = None,  # [B, H, T_past, D_h]
+        past_key_value: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
         """
         Args:
             hidden: [B, T, hidden_size]
             mask: Boolean mask broadcastable to the attention scores.
                 True allows attention.
+            past_key_value: Optional tuple of cached keys and values, each of
+                shape [B, H, T_past, D_h].
         Returns:
             output: [B, T, hidden_size]
+            present_key_value: Updated keys and values, each of shape
+                [B, H, T_past + T, D_h].
         """
         B, T, D = hidden.shape
         assert D == self.hidden_size, "input shape mismatches"
@@ -89,6 +93,64 @@ class MultiHeadAttention(nn.Module):
             k = torch.concat((k_cache, k), dim=-2)
             v = torch.concat((v_cache, v), dim=-2)
         output = self.attention(q, k, v, mask)
+        output = output.transpose(-2, -3).contiguous().view(B, T, D)
+        output = self.w_o(output)
+        return (output, (k, v))
+
+
+class MultiQueryAttention(nn.Module):
+    def __init__(self, hidden_size: int, num_heads: int):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads  # only for query head
+        assert hidden_size % num_heads == 0
+        self.head_dim = hidden_size // num_heads
+        self.w_q = nn.Linear(
+            hidden_size, hidden_size
+        )  # w_q: [B, T, D] -> [B, T, D], then reshape to [B, H, T, D_h]
+        self.w_k = nn.Linear(
+            hidden_size, self.head_dim
+        )  # w_k: [B, T, D] -> [B, T, D_h]
+        self.w_v = nn.Linear(
+            hidden_size, self.head_dim
+        )  # w_v: [B, T, D] -> [B, T, D_h]
+        self.w_o = nn.Linear(hidden_size, hidden_size)  # w_o: [B, T, D] -> [B, T, D]
+        self.attention = Attention()
+
+    def forward(
+        self,
+        hidden: Tensor,
+        mask: Tensor | None = None,
+        past_key_value: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
+        """
+        Args:
+            hidden: [B, T, hidden_size]
+            mask: Boolean mask broadcastable to the attention scores.
+                True allows attention.
+            past_key_value: Optional tuple of cached keys and values shared
+                across all query heads, each of shape [B, T_past, D_h].
+        Returns:
+            output: [B, T, hidden_size]
+            present_key_value: Updated keys and values, each of shape
+                [B, T_past + T, D_h].
+        """
+        B, T, D = hidden.size()
+        assert D == self.hidden_size, "input shape mismatches"
+        q = (
+            self.w_q(hidden)
+            .reshape(B, T, self.num_heads, self.head_dim)
+            .transpose(-2, -3)
+        )  # [B, H, T, D_h]
+        k = self.w_k(hidden)  # [B, T, D_h]
+        v = self.w_v(hidden)  # [B, T, D_h]
+        if past_key_value is not None:
+            k_cache, v_cache = past_key_value
+            k = torch.concat((k_cache, k), dim=-2)
+            v = torch.concat((v_cache, v), dim=-2)
+        output = self.attention(
+            q, k.unsqueeze(1), v.unsqueeze(1), mask
+        )  # [B, H, T, D_h]
         output = output.transpose(-2, -3).contiguous().view(B, T, D)
         output = self.w_o(output)
         return (output, (k, v))

@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from attn.attention import Attention
+from attention.attention import Attention
 
 CAUSAL = torch.ones(4, 4, dtype=torch.bool).tril()
 VALID_KEYS = torch.tensor(
@@ -20,7 +20,9 @@ VALID_KEYS = torch.tensor(
         pytest.param(None, id="no_mask"),
         pytest.param(CAUSAL, id="causal"),
         pytest.param(CAUSAL & VALID_KEYS[:, None, :], id="causal_right_padding"),
-        pytest.param(CAUSAL & VALID_KEYS.flip(-1)[:, None, :], id="causal_left_padding"),
+        pytest.param(
+            CAUSAL & VALID_KEYS.flip(-1)[:, None, :], id="causal_left_padding"
+        ),
     ],
 )
 def test_output_and_gradients_match_pytorch(shape, mask):

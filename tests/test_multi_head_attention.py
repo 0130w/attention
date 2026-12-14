@@ -2,7 +2,7 @@ import pytest
 import torch
 from torch import nn
 
-from attn.attention import MultiHeadAttention
+from attention.attention import MultiHeadAttention
 
 
 @pytest.fixture
