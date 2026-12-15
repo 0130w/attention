@@ -1,3 +1,13 @@
+"""Self-attention variants with different KV cache layouts.
+
+In tensor shapes, B is the batch size, H is the number of query heads, and
+D_h is the width of one head. With T new tokens and T_past cached tokens,
+each head attends from T_q = T queries to T_kv = T_past + T keys.
+
+Callers supply the mask. For causal attention, query i in the current chunk
+can attend to keys 0 through T_past + i, inclusive.
+"""
+
 from math import sqrt
 
 import torch
@@ -15,12 +25,12 @@ class Attention(nn.Module):
         Args:
             q: Queries of shape [..., T_q, D_h].
             k: Keys of shape [..., T_kv, D_h].
-            v: Values of shape [..., T_kv, D_h].
+            v: Values of shape [..., T_kv, D_v]. D_v can differ from D_h.
             mask: Boolean mask broadcastable to [..., T_q, T_kv].
                 True allows a query to attend to a key.
 
         Returns:
-            A tensor of shape [..., T_q, D_h]. Fully masked queries return zeros.
+            A tensor of shape [..., T_q, D_v]. Fully masked queries return zeros.
         """
         D = q.size(dim=-1)
         scores = q @ k.transpose(-2, -1)  # [..., T_q, T_kv]
@@ -29,14 +39,15 @@ class Attention(nn.Module):
         if mask is not None:
             fully_masked = ~mask.any(dim=-1, keepdim=True)
             scores.masked_fill_(~mask, -torch.inf)
-            # Avoid NaNs from softmax over a row of -inf, then zero its weights.
+            # Softmax would produce NaNs for a row containing only -inf.
             scores.masked_fill_(fully_masked, 0.0)
 
         weights = torch.softmax(scores, dim=-1)  # [..., T_q, T_kv]
         if fully_masked is not None:
+            # A row of zero scores gives uniform weights. Discard them here.
             weights = weights.masked_fill(fully_masked, 0.0)
 
-        output = weights @ v  # [..., T_q, D_h]
+        output = weights @ v  # [..., T_q, D_v]
         return output
 
 
@@ -65,17 +76,17 @@ class MultiHeadAttention(nn.Module):
         mask: Tensor | None = None,
         past_key_value: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
-        """
+        """Attend to the current tokens and any cached tokens.
+
         Args:
-            hidden: [B, T, hidden_size]
-            mask: Boolean mask broadcastable to the attention scores.
-                True allows attention.
-            past_key_value: Optional tuple of cached keys and values, each of
-                shape [B, H, T_past, D_h].
+            hidden: Current token representations of shape [B, T, hidden_size].
+            mask: Boolean mask broadcastable to [B, H, T, T_kv].
+                True allows a query to attend to a key.
+            past_key_value: Cached keys and values, each of shape [B, H, T_past, D_h].
+
         Returns:
-            output: [B, T, hidden_size]
-            present_key_value: Updated keys and values, each of shape
-                [B, H, T_past + T, D_h].
+            output: Representations of the current tokens, [B, T, hidden_size].
+            present_key_value: Updated keys and values, each of shape [B, H, T_kv, D_h].
         """
         B, T, D = hidden.shape
         assert D == self.hidden_size, "input shape mismatches"
@@ -95,10 +106,12 @@ class MultiHeadAttention(nn.Module):
             .transpose(-2, -3)
         )  # [B, H, T, D_h]
         if past_key_value is not None:
+            # Keep keys and values in token order so mask columns stay aligned.
             k_cache, v_cache = past_key_value
             k = torch.concat((k_cache, k), dim=-2)
             v = torch.concat((v_cache, v), dim=-2)
         output = self.attention(q, k, v, mask)
+        # Bring the heads for each token together before merging H and D_h.
         output = output.transpose(-2, -3).contiguous().view(B, T, D)
         output = self.w_o(output)
         return (output, (k, v))
@@ -126,17 +139,17 @@ class MultiQueryAttention(nn.Module):
         mask: Tensor | None = None,
         past_key_value: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
-        """
+        """Attend to a single sequence of keys and values shared by all heads.
+
         Args:
-            hidden: [B, T, hidden_size]
-            mask: Boolean mask broadcastable to the attention scores.
-                True allows attention.
-            past_key_value: Optional tuple of cached keys and values shared
-                across all query heads, each of shape [B, T_past, D_h].
+            hidden: Current token representations of shape [B, T, hidden_size].
+            mask: Boolean mask broadcastable to [B, H, T, T_kv].
+                True allows a query to attend to a key.
+            past_key_value: Cached keys and values, each of shape [B, T_past, D_h].
+
         Returns:
-            output: [B, T, hidden_size]
-            present_key_value: Updated keys and values, each of shape
-                [B, T_past + T, D_h].
+            output: Representations of the current tokens, [B, T, hidden_size].
+            present_key_value: Updated keys and values, each of shape [B, T_kv, D_h].
         """
         B, T, D = hidden.size()
         assert D == self.hidden_size, "input shape mismatches"
@@ -151,6 +164,7 @@ class MultiQueryAttention(nn.Module):
             k_cache, v_cache = past_key_value
             k = torch.concat((k_cache, k), dim=-2)
             v = torch.concat((v_cache, v), dim=-2)
+        # Add a singleton head axis for broadcasting. The cache stays three-dimensional.
         output = self.attention(
             q, k.unsqueeze(1), v.unsqueeze(1), mask
         )  # [B, H, T, D_h]
@@ -186,10 +200,10 @@ class GroupQueryAttention(nn.Module):
     def preprocess(self, mask: Tensor | None = None) -> Tensor | None:
         """Align the mask with scores of shape [B, H_kv, G, T_q, T_kv].
 
-        A 3D mask [H, T_q, T_kv] assigns each query head a mask shared across
-        the batch. Use [B, 1, T_q, T_kv] for one mask per batch item or
-        [B, H, T_q, T_kv] for one mask per item and query head. Both 2D masks
-        [T_q, T_kv] and already grouped 5D masks broadcast directly.
+        A 3D mask [H, T_q, T_kv] specifies one mask per query head across the
+        batch. Use [B, 1, T_q, T_kv] for one mask per batch item or
+        [B, H, T_q, T_kv] for one mask per item and query head. Shared 2D masks
+        [T_q, T_kv] and grouped 5D masks already broadcast to the score shape.
         """
         if mask is None or mask.ndim not in (3, 4):
             return mask
@@ -211,15 +225,15 @@ class GroupQueryAttention(nn.Module):
 
         Args:
             hidden: Current token representations of shape [B, T, hidden_size].
-            mask: Boolean mask for T queries and T_past + T keys. True allows
-                attention. See preprocess for supported mask shapes.
-            past_key_value: Optional cached keys and values, each of shape
+            mask: Boolean mask for T queries and T_kv keys. True allows a query
+                to attend to a key. See preprocess for supported mask shapes.
+            past_key_value: Cached keys and values, each of shape
                 [B, H_kv, T_past, D_h].
 
         Returns:
             output: Representations of the current tokens, [B, T, hidden_size].
             present_key_value: Updated keys and values, each of shape
-                [B, H_kv, T_past + T, D_h].
+                [B, H_kv, T_kv, D_h].
         """
         B, T, D = hidden.size()
         assert D == self.hidden_size, "input shape mismatches"
@@ -250,3 +264,92 @@ class GroupQueryAttention(nn.Module):
         output = output.movedim(3, 1).contiguous().view(B, T, D)
         output = self.w_o(output)
         return (output, (k, v))
+
+
+class MultiHeadLatentAttention(nn.Module):
+    """Multi-head latent attention with one cached KV vector per token.
+
+    Queries use a separate latent representation that is local to each call.
+    All heads share the cached KV representation. Each head projects it into
+    its own keys and values before computing attention.
+
+    Args:
+        hidden_size: Input and output width. Must be divisible by num_heads.
+        num_heads: Number of attention heads.
+        q_latent_dim: Width of the intermediate query representation.
+        kv_latent_dim: Number of elements cached per token in this layer.
+    """
+
+    def __init__(
+        self, hidden_size: int, num_heads: int, q_latent_dim: int, kv_latent_dim: int
+    ):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        assert hidden_size % num_heads == 0
+        self.head_dim = hidden_size // num_heads
+        self.q_latent_dim = q_latent_dim
+        self.kv_latent_dim = kv_latent_dim
+
+        # Factor the query projection through a vector of width q_latent_dim.
+        self.w_dq = nn.Linear(hidden_size, q_latent_dim, bias=False)
+        self.w_uq = nn.Linear(q_latent_dim, hidden_size, bias=False)
+
+        # Keys and values share a down-projection but have separate up-projections.
+        self.w_dkv = nn.Linear(hidden_size, kv_latent_dim, bias=False)
+        self.w_uk = nn.Linear(kv_latent_dim, hidden_size, bias=False)
+        self.w_uv = nn.Linear(kv_latent_dim, hidden_size, bias=False)
+        self.attention = Attention()
+        self.w_o = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(
+        self,
+        hidden: Tensor,
+        mask: Tensor | None = None,
+        kv_latent_cache: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Compute attention for the current tokens and update the latent cache.
+
+        Args:
+            hidden: Current token representations of shape [B, T, hidden_size].
+            mask: Boolean mask broadcastable to [B, H, T, T_kv].
+                True allows a query to attend to a key.
+            kv_latent_cache: Latent vectors for past tokens, [B, T_past, kv_latent_dim].
+
+        Returns:
+            output: Representations of the current tokens, [B, T, hidden_size].
+            kv_latent: Updated cache of shape [B, T_past + T, kv_latent_dim].
+        """
+        B, T, D = hidden.shape
+        assert D == self.hidden_size, "input shape mismatches"
+
+        # Only the current tokens need queries. Split the up-projection into H heads.
+        q = (
+            self.w_uq(self.w_dq(hidden))
+            .unflatten(2, (self.num_heads, self.head_dim))
+            .movedim(2, 1)
+        )  # [B, H, T, D_h]
+
+        # Append one latent vector per new token along the sequence axis.
+        kv_latent = self.w_dkv(hidden)  # [B, T, kv_latent_dim]
+        if kv_latent_cache is not None:
+            kv_latent = torch.concat((kv_latent_cache, kv_latent), dim=1)
+
+        # This version reconstructs K and V for all T_kv tokens on every call.
+        k = (
+            self.w_uk(kv_latent)
+            .unflatten(2, (self.num_heads, self.head_dim))
+            .movedim(2, 1)
+        )  # [B, H, T_kv, D_h]
+        v = (
+            self.w_uv(kv_latent)
+            .unflatten(2, (self.num_heads, self.head_dim))
+            .movedim(2, 1)
+        )  # [B, H, T_kv, D_h]
+
+        # Merge the heads for each new token. The output length stays T.
+        output = (
+            self.attention(q, k, v, mask).movedim(1, 2).contiguous().view(B, T, D)
+        )  # [B, T, D]
+        output = self.w_o(output)
+        return (output, kv_latent)
