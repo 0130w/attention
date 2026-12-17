@@ -10,6 +10,8 @@ can attend to keys 0 through T_past + i, inclusive.
 
 from math import sqrt
 
+from attention import rope
+from attention.rope import RotaryEmbedding
 import torch
 from torch import Tensor, nn
 
@@ -445,3 +447,57 @@ class MultiHeadLatentAttentionV2(nn.Module):
         output = output.movedim(1, 2).flatten(2)  # [B, T, H * D_c]
         output = self.w_o(output)
         return (output, kv_latent)
+
+
+class MultiHeadLatentAttentionV3(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        q_latent_dim: int,
+        kv_latent_dim: int,
+        rope_dim: int,
+        max_seq_len: int,
+    ) -> None:
+        super().__init__()
+        assert hidden_size % num_heads == 0
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.q_latent_dim = q_latent_dim
+        self.kv_latent_dim = kv_latent_dim
+        self.w_dkv = nn.Linear(hidden_size, kv_latent_dim, bias=False)
+        self.w_dq = nn.Linear(hidden_size, q_latent_dim, bias=False)
+        self.w_uqk = nn.Linear(q_latent_dim, num_heads * kv_latent_dim, bias=False)
+        self.w_qr = nn.Linear(q_latent_dim, num_heads * rope_dim, bias=False)
+        self.w_kr = nn.Linear(hidden_size, rope_dim, bias=False)
+        self.rope = RotaryEmbedding(rope_dim, max_seq_len)
+        self.rope_dim = rope_dim
+        self.attention = Attention()
+
+    def forward(
+        self,
+        hidden: Tensor,
+        mask: Tensor | None = None,
+        past_kv_latent: Tensor | None = None,
+    ):
+        B, T, D = hidden.shape
+        assert D == self.hidden_size, "input shape mismatches"
+        q_latent = self.w_dq(hidden)
+        q_c = (
+            self.w_uqk(q_latent)
+            .unflatten(-1, (self.num_heads, self.kv_latent_dim))
+            .movedim(2, 1)
+        )
+        q_r = self.rope(
+            self.w_qr(q_latent)
+            .unflatten(-1, (self.num_heads, self.rope_dim))
+            .movedim(2, 1)
+        )
+        q = torch.concat((q_c, q_r), dim=-1)
+        kv_latent = self.w_dkv(hidden)
+        if past_kv_latent is not None:
+            kv_latent = torch.concat((past_kv_latent, kv_latent))
+        k_r = self.rope(self.w_kr(hidden))
+        k = torch.concat((kv_latent, k_r), dim=-1)
+        output = self.attention(q, k, kv_latent.unsqueeze(1))
