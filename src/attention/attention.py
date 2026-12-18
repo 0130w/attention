@@ -10,10 +10,10 @@ can attend to keys 0 through T_past + i, inclusive.
 
 from math import sqrt
 
-from attention import rope
-from attention.rope import RotaryEmbedding
 import torch
 from torch import Tensor, nn
+
+from attention.rope import RotaryEmbedding
 
 
 class Attention(nn.Module):
@@ -450,6 +450,22 @@ class MultiHeadLatentAttentionV2(nn.Module):
 
 
 class MultiHeadLatentAttentionV3(nn.Module):
+    """Multi-head latent attention with absorbed projections and decoupled RoPE.
+
+    Applying RoPE in a separate branch keeps the content projections
+    independent of position, so V2's matrix absorption still applies.
+    Each head has its own rotary query. All heads share one rotary key per token.
+    Concatenating the two branches adds their dot products before softmax.
+
+    Args:
+        hidden_size: Input and output width. Must be divisible by num_heads.
+        num_heads: Number of query heads.
+        q_latent_dim: Width of the query representation shared by both branches.
+        kv_latent_dim: Width D_kv of each token's shared KV latent vector.
+        rope_dim: Even width D_r of each rotary query and the shared rotary key.
+        max_seq_len: Maximum total number of cached and current tokens.
+    """
+
     def __init__(
         self,
         hidden_size: int,
@@ -471,6 +487,7 @@ class MultiHeadLatentAttentionV3(nn.Module):
         self.w_uqk = nn.Linear(q_latent_dim, num_heads * kv_latent_dim, bias=False)
         self.w_qr = nn.Linear(q_latent_dim, num_heads * rope_dim, bias=False)
         self.w_kr = nn.Linear(hidden_size, rope_dim, bias=False)
+        self.w_o = nn.Linear(num_heads * kv_latent_dim, hidden_size, bias=False)
         self.rope = RotaryEmbedding(rope_dim, max_seq_len)
         self.rope_dim = rope_dim
         self.attention = Attention()
@@ -479,25 +496,63 @@ class MultiHeadLatentAttentionV3(nn.Module):
         self,
         hidden: Tensor,
         mask: Tensor | None = None,
-        past_kv_latent: Tensor | None = None,
-    ):
-        B, T, D = hidden.shape
-        assert D == self.hidden_size, "input shape mismatches"
+        past_kv_cache: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Attend to the prefix and append the current tokens to the cache.
+
+        Args:
+            hidden: Current token representations of shape [B, T, hidden_size].
+            mask: Boolean mask broadcastable to [B, H, T, T_kv].
+                True allows a query to attend to a key.
+            past_kv_cache: Previous cache of shape [B, T_past, D_kv + D_r].
+                Each row holds the KV latent vector followed by the rotated key.
+
+        Returns:
+            output: Representations of the current tokens, [B, T, hidden_size].
+            cache: Updated cache of shape [B, T_kv, D_kv + D_r].
+        """
+        hidden_size = hidden.size(dim=-1)
+        assert hidden_size == self.hidden_size, "input shape mismatches"
+        # Cached keys are already rotated. Only new tokens need positions.
+        offset = past_kv_cache.size(1) if past_kv_cache is not None else 0
+        positions = torch.arange(offset, offset + hidden.size(1), device=hidden.device)
+
+        # Split both projections into heads before pairing each head's features.
         q_latent = self.w_dq(hidden)
         q_c = (
             self.w_uqk(q_latent)
             .unflatten(-1, (self.num_heads, self.kv_latent_dim))
             .movedim(2, 1)
-        )
+        )  # [B, H, T_q, D_kv]
         q_r = self.rope(
             self.w_qr(q_latent)
             .unflatten(-1, (self.num_heads, self.rope_dim))
-            .movedim(2, 1)
+            .movedim(2, 1),
+            positions,
+        )  # [B, H, T_q, D_r]
+        q = torch.concat((q_c, q_r), dim=-1)  # [B, H, T, D_kv + D_r]
+
+        # Pack features along the last axis, then append tokens along the time axis.
+        kv_latent = self.w_dkv(hidden)  # [B, T, D_kv]
+        k_r = self.rope(self.w_kr(hidden), positions)  # [B, T, D_r]
+        cache = torch.concat((kv_latent, k_r), dim=-1)  # [B, T, D_kv + D_r]
+        if past_kv_cache is not None:
+            cache = torch.concat((past_kv_cache, cache), dim=1)  # [B, T_kv, D_kv + D_r]
+
+        # All heads share the full prefix. Only the latent features serve as values.
+        k = cache.unsqueeze(1)  # [B, 1, T_kv, D_kv + D_r]
+        v = k[..., : self.kv_latent_dim]  # [B, 1, T_kv, D_kv]
+
+        # Absorption preserves dot products, so keep the divisor sqrt(D_h + D_r).
+        output = self.w_o(
+            self.attention(
+                q,
+                k,
+                v,
+                mask=mask,
+                scale=sqrt(self.head_dim + self.rope_dim),
+            )
+            .movedim(1, 2)
+            .flatten(2)
         )
-        q = torch.concat((q_c, q_r), dim=-1)
-        kv_latent = self.w_dkv(hidden)
-        if past_kv_latent is not None:
-            kv_latent = torch.concat((past_kv_latent, kv_latent))
-        k_r = self.rope(self.w_kr(hidden))
-        k = torch.concat((kv_latent, k_r), dim=-1)
-        output = self.attention(q, k, kv_latent.unsqueeze(1))
+        return output, cache
